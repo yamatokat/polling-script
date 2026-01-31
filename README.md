@@ -20,8 +20,8 @@ chmod +x ./polling.sh
 
 - 実行間隔（例: `30`, `10s`, `5m`, `1h`）
 - API URL
-- API Key
-- ID Token
+- X-API-KEY
+- Cognito の `ClientId` / `USERNAME` / `PASSWORD`
 
 終了は `Ctrl+C` です。
 
@@ -31,14 +31,14 @@ chmod +x ./polling.sh
 - レスポンスヘッダ: `data/YYYYMMDD_HHMMSS.headers`
 - 実行ログ: `logs/polling.log`
 
-### 認証ヘッダ（必要に応じて変更）
+### 認証ヘッダ
 
-現状は以下のヘッダで送信します。
+各ポーリング周期ごとに、Cognito の `InitiateAuth`（`USER_PASSWORD_AUTH`）で `IdToken` を取得し、次のヘッダで API を呼び出します。
 
-- `x-api-key: <API Key>`
-- `Authorization: Bearer <ID Token>`
+- `X-API-KEY: <入力した値>`
+- `Authorization: <Cognito で取得した IdToken>`
 
-API 側の仕様が異なる場合は、[polling.sh](polling.sh) 内の `API_KEY_HEADER_NAME` / `AUTH_HEADER_VALUE` を変更してください。
+※ `Authorization: Bearer <token>` が必要な API の場合は、[polling.sh](polling.sh) の該当箇所を調整します（要望ください）。
 
 # polling-script
 automated periodic API polling script

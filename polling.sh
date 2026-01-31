@@ -57,6 +57,83 @@ parse_interval_seconds() {
   return 1
 }
 
+json_extract_jxa() {
+  local path="$1"
+
+  # Reads JSON from stdin and prints the value at dot-path (e.g. AuthenticationResult.IdToken)
+  # Uses macOS built-in osascript (JavaScript for Automation) to avoid extra installs.
+  osascript -l JavaScript - "$path" <<'JXA'
+ObjC.import('Foundation');
+
+function readStdin() {
+  var data = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
+  return ObjC.unwrap($.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding));
+}
+
+var path = ($.argv[0] || '').split('.').filter(function (s) { return s.length > 0; });
+var text = readStdin();
+var obj = JSON.parse(text);
+var cur = obj;
+
+for (var i = 0; i < path.length; i++) {
+  if (cur === null || cur === undefined) break;
+  cur = cur[path[i]];
+}
+
+if (cur === null || cur === undefined) {
+  $.exit(2);
+}
+
+console.log(cur);
+JXA
+}
+
+get_cognito_id_token() {
+  local client_id="$1"
+  local username="$2"
+  local password="$3"
+
+  local cognito_url="https://cognito-idp.ap-northeast-1.amazonaws.com"
+
+  local tmp_body
+  tmp_body="$(mktemp)"
+
+  # NOTE: AuthFlow=USER_PASSWORD_AUTH must be enabled on the App Client.
+  local payload
+  payload="$(printf '{"AuthFlow":"USER_PASSWORD_AUTH","ClientId":"%s","AuthParameters":{"USERNAME":"%s","PASSWORD":"%s"}}' \
+    "$client_id" "$username" "$password")"
+
+  local curl_exit=0
+  local http_code
+  http_code="$(curl -sS -o "$tmp_body" \
+    -H 'Content-Type: application/x-amz-json-1.1' \
+    -H 'X-Amz-Target: AWSCognitoIdentityProviderService.InitiateAuth' \
+    -X POST \
+    -d "$payload" \
+    -w "%{http_code}" \
+    "$cognito_url" \
+    || curl_exit=$?; print -r -- "${http_code:-}" )"
+
+  if [[ "$curl_exit" -ne 0 ]]; then
+    rm -f "$tmp_body"
+    return 10
+  fi
+
+  if ! ([[ "$http_code" =~ '^[0-9]+$' ]] && [[ "$http_code" -ge 200 && "$http_code" -lt 300 ]]); then
+    rm -f "$tmp_body"
+    return 11
+  fi
+
+  local id_token=""
+  if ! id_token="$(cat "$tmp_body" | json_extract_jxa 'AuthenticationResult.IdToken' 2>/dev/null)"; then
+    rm -f "$tmp_body"
+    return 12
+  fi
+
+  rm -f "$tmp_body"
+  print -r -- "$id_token"
+}
+
 # ---- interactive inputs ----
 
 print -r -- "定期APIコールを開始します（終了は Ctrl+C）"
@@ -76,15 +153,12 @@ fi
 
 prompt_nonempty API_URL "API URL を入力してください: "
 
-print -r -- "API Key と ID Token を入力してください（画面に表示されます）"
-print -r -- "※ 画面に表示されたくない場合は、実行前に 'stty -echo' を使う運用にしてください。"
+prompt_nonempty X_API_KEY "X-API-KEY: "
 
-prompt_nonempty API_KEY "API Key: "
-prompt_nonempty ID_TOKEN "ID Token: "
-
-# Headers: adjust here if your API expects different header names.
-API_KEY_HEADER_NAME="x-api-key"
-AUTH_HEADER_VALUE="Bearer $ID_TOKEN"
+print -r -- "Cognito から ID Token を取得するための情報を入力してください"
+prompt_nonempty COGNITO_CLIENT_ID "ClientId: "
+prompt_nonempty COGNITO_USERNAME "USERNAME: "
+prompt_nonempty COGNITO_PASSWORD "PASSWORD: "
 
 log INFO "開始: interval=${INTERVAL_SECONDS}s url=$API_URL"
 
@@ -98,13 +172,23 @@ while true; do
   tmp_body="$(mktemp)"
   tmp_headers="$(mktemp)"
 
+  # ID Token is fetched every cycle (as requested).
+  id_token=""
+  if ! id_token="$(get_cognito_id_token "$COGNITO_CLIENT_ID" "$COGNITO_USERNAME" "$COGNITO_PASSWORD")"; then
+    log ERROR "ID Token 取得に失敗しました。次回まで ${INTERVAL_SECONDS}s 待機します。"
+    rm -f "$tmp_body" "$tmp_headers"
+    sleep "$INTERVAL_SECONDS"
+    continue
+  fi
+
   http_code=""
   curl_exit=0
 
   # -sS: silent but show errors, -D: dump headers
+  # Authorization header format follows user example: raw token (no 'Bearer ' prefix).
   http_code="$(curl -sS -D "$tmp_headers" -o "$tmp_body" \
-    -H "$API_KEY_HEADER_NAME: $API_KEY" \
-    -H "Authorization: $AUTH_HEADER_VALUE" \
+    -H "X-API-KEY: $X_API_KEY" \
+    -H "Authorization: $id_token" \
     -H "Accept: application/json" \
     -w "%{http_code}" \
     "$API_URL" \
